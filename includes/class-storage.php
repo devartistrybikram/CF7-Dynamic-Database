@@ -141,7 +141,10 @@ class CF7DBM_Storage
             return;
         }
 
-        $row            = array('submitted_at' => current_time('mysql'));
+        $row = array(
+            'submitted_at' => current_time('mysql'),
+            'status'       => 'active', // REQUIRED
+        );
         $formats        = array('%s');
 
         foreach ($schema['fields'] as $field) {
@@ -291,12 +294,21 @@ class CF7DBM_Storage
         $today_entries     = 0;
         $per_form          = array();
         $today_date        = current_time('Y-m-d');
+        $month_start = date('Y-m-01 00:00:00', current_time('timestamp'));
+        $month_end   = date('Y-m-t 23:59:59', current_time('timestamp'));
+        $month_entries = 0;
 
         foreach ($forms as $form) {
             $total_entries += (int) $form->total_submissions;
             $today_entries += (int) $wpdb->get_var($wpdb->prepare("SELECT COUNT(*) FROM {$form->table_name} WHERE DATE(submitted_at) = %s", $today_date));
             $latest_entry   = $wpdb->get_row("SELECT * FROM {$form->table_name} ORDER BY submitted_at DESC, id DESC LIMIT 1", ARRAY_A);
-
+            $month_entries += (int) $wpdb->get_var(
+                $wpdb->prepare(
+                    "SELECT COUNT(*) FROM {$form->table_name} WHERE submitted_at BETWEEN %s AND %s",
+                    $month_start,
+                    $month_end
+                )
+            );
             $per_form[] = array(
                 'form_id'           => (int) $form->form_id,
                 'form_title'        => $form->form_title,
@@ -310,6 +322,7 @@ class CF7DBM_Storage
             'total_forms'       => count($forms),
             'total_submissions' => $total_entries,
             'today_submissions' => $today_entries,
+            'this_month'        => $month_entries,
             'per_form'          => $per_form,
         );
     }
@@ -327,7 +340,12 @@ class CF7DBM_Storage
 
         $record = $this->get_form_record($form_id);
         if (! $record) {
-            return array('items' => array(), 'total_items' => 0, 'total_pages' => 0, 'schema' => array());
+            return array(
+                'items'       => array(),
+                'total_items' => 0,
+                'total_pages' => 0,
+                'schema'      => array()
+            );
         }
 
         $schema          = CF7DBM_Utils::decode_schema($record->fields);
@@ -335,29 +353,61 @@ class CF7DBM_Storage
         $page            = max(1, absint(isset($args['page']) ? $args['page'] : 1));
         $per_page        = max(1, absint(isset($args['per_page']) ? $args['per_page'] : $this->settings->get('entries_per_page')));
         $allowed_columns = array('id', 'submitted_at');
-        $where           = '1=1';
-        $search_params   = array();
 
+        // ✅ STATUS FILTER (FIXED)
+        $status = isset($args['status']) ? sanitize_key($args['status']) : 'all';
+
+        if (!in_array($status, ['all', 'active', 'trash'], true)) {
+            $status = 'all';
+        }
+
+        $where = '1=1';
+
+        if ($status === 'active') {
+            $where .= " AND (status = 'active' OR status IS NULL)";
+        } elseif ($status === 'trash') {
+            $where .= " AND status = 'trash'";
+        }
+        // if 'all' → no filter
+
+        $search_params = array();
+
+        // Allowed columns
         foreach ($schema as $field) {
             $allowed_columns[] = $field['column'];
         }
 
-        $orderby = isset($args['orderby']) && in_array($args['orderby'], $allowed_columns, true) ? $args['orderby'] : 'submitted_at';
-        $order   = isset($args['order']) && 'ASC' === strtoupper((string) $args['order']) ? 'ASC' : 'DESC';
+        // Sorting
+        $orderby = isset($args['orderby']) && in_array($args['orderby'], $allowed_columns, true)
+            ? $args['orderby']
+            : 'submitted_at';
 
+        $order = (isset($args['order']) && 'ASC' === strtoupper((string) $args['order'])) ? 'ASC' : 'DESC';
+
+        // 🔍 SEARCH
         if ('' !== $search) {
             $like_parts = array();
+
             foreach ($allowed_columns as $column) {
-                $like_parts[]   = "`{$column}` LIKE %s";
+                $like_parts[]    = "`{$column}` LIKE %s";
                 $search_params[] = '%' . $wpdb->esc_like($search) . '%';
             }
 
             $where .= ' AND (' . implode(' OR ', $like_parts) . ')';
         }
 
-        $count_sql   = "SELECT COUNT(*) FROM {$record->table_name} WHERE {$where}";
-        $count_value = $search_params ? $wpdb->get_var($wpdb->prepare($count_sql, $search_params)) : $wpdb->get_var($count_sql);
-        $data_sql    = "SELECT * FROM {$record->table_name} WHERE {$where} ORDER BY `{$orderby}` {$order}, id {$order} LIMIT %d OFFSET %d";
+        // COUNT QUERY
+        $count_sql = "SELECT COUNT(*) FROM {$record->table_name} WHERE {$where}";
+        $count_value = $search_params
+            ? $wpdb->get_var($wpdb->prepare($count_sql, $search_params))
+            : $wpdb->get_var($count_sql);
+
+        // DATA QUERY
+        $data_sql = "SELECT * FROM {$record->table_name} 
+                    WHERE {$where} 
+                    ORDER BY `{$orderby}` {$order}, id {$order} 
+                    LIMIT %d OFFSET %d";
+
         $data_params = array_merge($search_params, array($per_page, ($page - 1) * $per_page));
 
         return array(
@@ -454,30 +504,41 @@ class CF7DBM_Storage
     public function update_entry($form_id, $entry_id, $values)
     {
         global $wpdb;
-
         $record = $this->get_form_record($form_id);
-        if (! $record) {
+        if (!$record) {
             return false;
         }
-
         $schema = CF7DBM_Utils::decode_schema($record->fields);
-        $data   = array();
-
+        $data   = [];
         foreach ($schema as $field) {
-            if (! array_key_exists($field['name'], $values)) {
+            if (!array_key_exists($field['name'], $values)) {
                 continue;
             }
-
-            $data[$field['column']] = CF7DBM_Utils::normalize_submission_value($values[$field['name']], $field);
+            $raw = $values[$field['name']];
+            if (is_array($raw)) {
+                $raw = implode(', ', array_map('strval', $raw));
+            }
+            if ($raw === null) {
+                $raw = '';
+            }
+            $data[$field['column']] = CF7DBM_Utils::normalize_submission_value($raw, $field);
         }
-
         if (empty($data)) {
             return false;
         }
+        $set_parts = [];
+        $params    = [];
+        foreach ($data as $column => $value) {
+            $set_parts[] = "`{$column}` = %s";
+            $params[]    = $value;
+        }
+        $params[] = absint($entry_id);
+        $sql = "UPDATE {$record->table_name} 
+                SET " . implode(', ', $set_parts) . " 
+                WHERE id = %d";
 
-        $result = $wpdb->update($record->table_name, $data, array('id' => absint($entry_id)), array_fill(0, count($data), '%s'), array('%d'));
-
-        return false !== $result;
+        $result = $wpdb->query($wpdb->prepare($sql, $params));
+        return ($result !== false);
     }
 
     /**
@@ -547,11 +608,105 @@ class CF7DBM_Storage
         }
 
         $holders = implode(', ', array_fill(0, count($entry_ids), '%d'));
-        $deleted = (int) $wpdb->query($wpdb->prepare("DELETE FROM {$record->table_name} WHERE id IN ({$holders})", $entry_ids));
+
+        $updated = (int) $wpdb->query($wpdb->prepare("UPDATE {$record->table_name} SET status = 'trash' WHERE id IN ({$holders})",$entry_ids));
 
         $this->refresh_form_totals($form_id);
 
-        return $deleted;
+        return $updated;
+    }
+
+    /**
+     * Restore entries from trash.
+     *
+     * @param int   $form_id Form ID.
+     * @param int[] $entry_ids Entry IDs.
+     * @return int Number of rows updated.
+     */
+    public function restore_entries($form_id, $entry_ids)
+    {
+        global $wpdb;
+
+        $record = $this->get_form_record($form_id);
+        if (!$record) return 0;
+
+        $entry_ids = array_map('absint', $entry_ids);
+        $holders = implode(', ', array_fill(0, count($entry_ids), '%d'));
+
+        return $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$record->table_name} SET status='active' WHERE id IN ({$holders})",
+                $entry_ids
+            )
+        );
+    }
+
+    /**
+     * Permanently delete entries.
+     *
+     * @param int   $form_id Form ID.
+     * @param int[] $entry_ids Entry IDs.
+     * @return int Number of rows deleted.
+     */
+    public function permanently_delete_entries($form_id, $entry_ids)
+    {
+        global $wpdb;
+
+        $record = $this->get_form_record($form_id);
+        if (!$record) return 0;
+
+        $entry_ids = array_map('absint', $entry_ids);
+        $holders = implode(', ', array_fill(0, count($entry_ids), '%d'));
+
+        return $wpdb->query(
+            $wpdb->prepare(
+                "DELETE FROM {$record->table_name} WHERE id IN ({$holders})",
+                $entry_ids
+            )
+        );
+    }
+
+    /**
+     * Get entry counts for a specific form.
+     *
+     * @param int $form_id Form ID.
+     * @return array Associative array with counts: all, active, and trash.
+     */
+    public function get_entry_counts($form_id)
+    {
+        global $wpdb;
+
+        $record = $this->get_form_record($form_id);
+        if (!$record) return [];
+
+        return array(
+            'all'    => (int) $wpdb->get_var("SELECT COUNT(*) FROM {$record->table_name}"),
+            'active' => (int) $wpdb->get_var("SELECT COUNT(*) FROM {$record->table_name} WHERE status='active'"),
+            'trash'  => (int) $wpdb->get_var("SELECT COUNT(*) FROM {$record->table_name} WHERE status='trash'")
+        );
+    }
+
+    /**
+     * Get available months for a specific form's submissions.
+     *
+     * @param int $form_id Form ID.
+     * @return array List of months (year-month and label).
+     */
+    public function get_available_months($form_id)
+    {
+        global $wpdb;
+
+        $record = $this->get_form_record($form_id);
+        if (! $record) {
+            return array();
+        }
+
+        return (array) $wpdb->get_results(
+            "SELECT DISTINCT DATE_FORMAT(submitted_at, '%Y%m') AS ym,
+                    DATE_FORMAT(submitted_at, '%M %Y') AS label
+            FROM {$record->table_name}
+            ORDER BY ym DESC"
+        );
     }
 
     /**
@@ -714,7 +869,7 @@ class CF7DBM_Storage
         global $wpdb;
 
         $charset_collate = $wpdb->get_charset_collate();
-        $wpdb->query("CREATE TABLE IF NOT EXISTS {$table_name} (id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT, submitted_at DATETIME NOT NULL, PRIMARY KEY (id)) {$charset_collate}");
+        $wpdb->query("CREATE TABLE IF NOT EXISTS {$table_name} (id BIGINT(20) UNSIGNED NOT NULL AUTO_INCREMENT,submitted_at DATETIME NOT NULL,status VARCHAR(20) DEFAULT 'active',PRIMARY KEY (id)) {$charset_collate}");
     }
 
     /**
@@ -730,6 +885,9 @@ class CF7DBM_Storage
         global $wpdb;
 
         $existing_columns = $this->get_table_columns($table_name);
+        if (!in_array('status', $existing_columns, true)) {
+            $wpdb->query("ALTER TABLE {$table_name} ADD COLUMN status VARCHAR(20) DEFAULT 'active'");
+        }
         $old_map          = array();
         $new_map          = array();
 
@@ -750,6 +908,19 @@ class CF7DBM_Storage
                 $wpdb->query("ALTER TABLE {$table_name} DROP COLUMN `{$column}`");
             }
         }
+        // 🔥 Fix old data (NULL → active)
+        $wpdb->query("UPDATE {$table_name} SET status='active' WHERE status IS NULL");
+        // 🔥 Ensure status column exists
+        $existing_columns = $this->get_table_columns($table_name);
+
+        if (!in_array('status', $existing_columns, true)) {
+            global $wpdb;
+            $wpdb->query("ALTER TABLE {$table_name} ADD COLUMN status VARCHAR(20) DEFAULT 'active'");
+        }
+
+        // 🔥 Fix old data (NULL → active)
+        global $wpdb;
+        $wpdb->query("UPDATE {$table_name} SET status='active' WHERE status IS NULL");
     }
 
     /**
@@ -920,6 +1091,7 @@ class CF7DBM_Storage
      */
     protected function is_ignored_posted_field($field_name)
     {
+        // Default system fields (DO NOT REMOVE)
         $ignored_fields = array(
             '_wpcf7',
             '_wpcf7_version',
@@ -935,7 +1107,17 @@ class CF7DBM_Storage
             'g-recaptcha-response',
         );
 
-        return in_array($field_name, $ignored_fields, true);
+        // 🔥 Add user-defined ignored fields
+        $custom = (string) $this->settings->get('ignore_fields');
+
+        if (!empty($custom)) {
+            $custom_fields = array_filter(array_map('trim', explode(',', $custom)));
+            $custom_fields = array_map('sanitize_key', $custom_fields);
+
+            $ignored_fields = array_merge($ignored_fields, $custom_fields);
+        }
+
+        return in_array(sanitize_key($field_name), $ignored_fields, true);
     }
 
     /**
@@ -1021,5 +1203,56 @@ class CF7DBM_Storage
         }
 
         return array_slice($preferred, 0, 5);
+    }
+    /**
+     * Get recent entries across all registered forms.
+     *
+     * @param int $limit Number of entries to return.
+     * @return array List of recent entries with name and submission time.
+     */
+    public function get_recent_entries($limit = 10)
+    {
+        global $wpdb;
+
+        $entries = [];
+
+        foreach ($this->get_registered_forms() as $form) {
+
+            $rows = $wpdb->get_results(
+                "SELECT * FROM {$form->table_name} ORDER BY submitted_at DESC LIMIT " . intval($limit),
+                ARRAY_A
+            );
+
+            if (!$rows) continue;
+
+            $schema = CF7DBM_Utils::decode_schema($form->fields);
+
+            foreach ($rows as $row) {
+
+                // Try to detect "name" field
+                $name = 'Unknown';
+
+                foreach ($schema as $field) {
+                    if (in_array($field['type'], ['text', 'name'], true) || strpos((string) $field['name'], 'name') !== false) {
+                        if (!empty($row[$field['column']])) {
+                            $name = $row[$field['column']];
+                            break;
+                        }
+                    }
+                }
+
+                $entries[] = [
+                    'name' => $name,
+                    'time' => $row['submitted_at']
+                ];
+            }
+        }
+
+        // Sort globally (important)
+        usort($entries, function ($a, $b) {
+            return strtotime($b['time']) - strtotime($a['time']);
+        });
+
+        return array_slice($entries, 0, $limit);
     }
 }
